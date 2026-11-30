@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { FEEDBACK_COLUMNS, addComment, createFeedback, getFeedback, getVersionPlan, listApps, listFeedback, resolveFeedbackRef, resolveTargetPlatforms, setVersion, updateStatus } from './tools';
+import { FEEDBACK_COLUMNS, addComment, createFeedback, createRelease, getFeedback, getVersionPlan, listApps, listFeedback, resolveFeedbackRef, resolveTargetPlatforms, setVersion, updateStatus } from './tools';
 
 type QueryResult = { data: unknown; error: Error | null };
 
@@ -625,7 +625,7 @@ describe('setVersion', () => {
     const outcome = await setVersion(client, 'MYAPP-7', '9.9.9');
 
     expect(outcome.ok).toBe(false);
-    if (!outcome.ok) expect(outcome.error).toBe("No release '9.9.9' for this app. Available versions: 2.6.1, 2.6.0. Create new releases in the admin UI.");
+    if (!outcome.ok) expect(outcome.error).toBe("No release '9.9.9' for this app. Available versions: 2.6.1, 2.6.0. Create a new release with create_release.");
     expect(client.from).not.toHaveBeenCalledWith('feedback_release_targets');
   });
 
@@ -733,6 +733,150 @@ describe('createFeedback', () => {
     const client = createClient({ apps: [appBuilder] });
 
     const outcome = await createFeedback(client, { app: 'nope', type: 'bug', title: 'T', description: 'D' });
+
+    expect(outcome).toEqual({ ok: false, error: "No app with slug 'nope'. Use list_apps to see valid slugs." });
+  });
+});
+
+describe('createRelease', () => {
+  const MULTI_APP = { ...APP, platforms: ['ios', 'android'] };
+  const GROUP = { id: 'rg-new', semver: '2.8.3', title: null, notes: null, created_at: '2026-11-30T00:00:00Z' };
+
+  function argOf(builder: ReturnType<typeof createBuilder>, method: string): unknown[] | undefined {
+    return builder.calls.find(([m]: [string, unknown[]]) => m === method)?.[1];
+  }
+
+  function clientFor(app: unknown, opts: { existing?: unknown; platformRows?: unknown[]; extraUpserts?: number } = {}) {
+    const upserts = Array.from({ length: 1 + (opts.extraUpserts ?? 0) }, () => createBuilder({ data: null, error: null }));
+    const builders = {
+      apps: [createBuilder({ data: app, error: null })],
+      release_groups: [
+        createBuilder({ data: opts.existing ?? null, error: null }),
+        createBuilder({ data: GROUP, error: null }),
+      ],
+      release_group_platforms: [
+        ...upserts,
+        createBuilder({ data: opts.platformRows ?? [], error: null }),
+      ],
+    };
+    return { client: createClient(builders), builders };
+  }
+
+  it('creates a planned release with the default all row for a multi-platform app', async () => {
+    const rows = [{ platform: 'all', version: '2.8.3', status: 'planned', released_at: null }];
+    const { client, builders } = clientFor(MULTI_APP, { platformRows: rows });
+
+    const outcome = await createRelease(client, { app: 'my-app', version: ' 2.8.3 ' });
+
+    expect(outcome).toEqual({
+      ok: true,
+      data: {
+        app: APP,
+        release: { semver: '2.8.3', title: null, notes: null, created_at: '2026-11-30T00:00:00Z' },
+        platforms: rows,
+      },
+    });
+    // Same release_groups row the admin UI's upsert writes: app and semver only.
+    expect(argOf(builders.release_groups[1], 'insert')).toEqual([{ app_id: 'app-1', semver: '2.8.3' }]);
+    expect(builders.release_groups[1].upsert).not.toHaveBeenCalled();
+    expect(argOf(builders.release_group_platforms[0], 'upsert')).toEqual([
+      { release_group_id: 'rg-new', platform: 'all', version: '2.8.3', status: 'planned', released_at: null },
+      { onConflict: 'release_group_id,platform', ignoreDuplicates: true },
+    ]);
+    expect(eqArgsOf(builders.release_group_platforms[1])).toContainEqual(['release_group_id', 'rg-new']);
+  });
+
+  it('uses the only platform as the default row of a single-platform app', async () => {
+    const { client, builders } = clientFor({ ...APP, platforms: ['ios'] });
+
+    const outcome = await createRelease(client, { app: 'my-app', version: '1.0.0' });
+
+    expect(outcome.ok).toBe(true);
+    expect(argOf(builders.release_group_platforms[0], 'upsert')?.[0]).toMatchObject({ platform: 'ios', status: 'planned' });
+  });
+
+  it('adds a planned row per requested platform next to the default one', async () => {
+    const { client, builders } = clientFor(MULTI_APP, { extraUpserts: 1 });
+
+    const outcome = await createRelease(client, { app: 'my-app', version: '2.8.3', platforms: ['ios', 'ios', 'all'] });
+
+    expect(outcome.ok).toBe(true);
+    const written = builders.release_group_platforms.slice(0, 2).map((b) => argOf(b, 'upsert')?.[0]);
+    expect(written).toEqual([
+      { release_group_id: 'rg-new', platform: 'all', version: '2.8.3', status: 'planned', released_at: null },
+      { release_group_id: 'rg-new', platform: 'ios', version: '2.8.3', status: 'planned', released_at: null },
+    ]);
+  });
+
+  it('refuses an existing version without writing anything', async () => {
+    const { client, builders } = clientFor(MULTI_APP, { existing: { id: 'rg-old' } });
+
+    const outcome = await createRelease(client, { app: 'my-app', version: '2.8.3' });
+
+    expect(outcome).toEqual({
+      ok: false,
+      error: "Release '2.8.3' already exists for app 'my-app'. Use get_version_plan to inspect it or set_version to assign items to it.",
+    });
+    expect(builders.release_groups[1].insert).not.toHaveBeenCalled();
+    expect(client.from).not.toHaveBeenCalledWith('release_group_platforms');
+  });
+
+  it('reports a duplicate created concurrently (unique violation) without further writes', async () => {
+    const clash = Object.assign(new Error('duplicate key value'), { code: '23505' });
+    const client = createClient({
+      apps: [createBuilder({ data: MULTI_APP, error: null })],
+      release_groups: [createBuilder({ data: null, error: null }), createBuilder({ data: null, error: clash })],
+    });
+
+    const outcome = await createRelease(client, { app: 'my-app', version: '2.8.3' });
+
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) expect(outcome.error).toContain('already exists');
+    expect(client.from).not.toHaveBeenCalledWith('release_group_platforms');
+  });
+
+  it('rejects versions that are not semver without querying', async () => {
+    const client = createClient({});
+
+    for (const version of ['', '2.8', 'v2.8.3', '2.8.3.1', '02.8.3', 'latest']) {
+      const outcome = await createRelease(client, { app: 'my-app', version });
+      expect(outcome.ok).toBe(false);
+      if (!outcome.ok) expect(outcome.error).toContain('semver');
+    }
+    expect(client.from).not.toHaveBeenCalled();
+  });
+
+  it('accepts pre-release and build metadata', async () => {
+    const { client } = clientFor(MULTI_APP);
+
+    expect((await createRelease(client, { app: 'my-app', version: '3.0.0-beta.1+42' })).ok).toBe(true);
+  });
+
+  it('rejects unknown platforms and all for a single-platform app before writing', async () => {
+    const multi = clientFor(MULTI_APP);
+    expect(await createRelease(multi.client, { app: 'my-app', version: '2.8.3', platforms: ['web'] }))
+      .toEqual({ ok: false, error: 'Unknown platform(s) web. Allowed: all, ios, android.' });
+    expect(multi.client.from).not.toHaveBeenCalledWith('release_groups');
+
+    const single = clientFor({ ...APP, platforms: ['ios'] });
+    expect(await createRelease(single.client, { app: 'my-app', version: '2.8.3', platforms: ['all'] }))
+      .toEqual({ ok: false, error: 'Unknown platform(s) all. Allowed: ios.' });
+    expect(single.client.from).not.toHaveBeenCalledWith('release_groups');
+  });
+
+  it('refuses an app without platforms', async () => {
+    const { client } = clientFor({ ...APP, platforms: [] });
+
+    const outcome = await createRelease(client, { app: 'my-app', version: '2.8.3' });
+
+    expect(outcome.ok).toBe(false);
+    expect(client.from).not.toHaveBeenCalledWith('release_groups');
+  });
+
+  it('returns a helpful error for an unknown app slug', async () => {
+    const { client } = clientFor(null);
+
+    const outcome = await createRelease(client, { app: 'nope', version: '2.8.3' });
 
     expect(outcome).toEqual({ ok: false, error: "No app with slug 'nope'. Use list_apps to see valid slugs." });
   });

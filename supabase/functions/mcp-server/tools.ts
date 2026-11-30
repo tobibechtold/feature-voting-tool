@@ -484,8 +484,8 @@ export async function setVersion(
     throwIfError(availableError);
     const semvers = (available ?? []).map((row: { semver: string }) => row.semver);
     const hint = semvers.length > 0
-      ? `Available versions: ${semvers.join(', ')}. Create new releases in the admin UI.`
-      : 'This app has no releases yet. Create one in the admin UI first.';
+      ? `Available versions: ${semvers.join(', ')}. Create a new release with create_release.`
+      : 'This app has no releases yet. Create one with create_release first.';
     return { ok: false, error: `No release '${semver}' for this app. ${hint}` };
   }
 
@@ -635,4 +635,119 @@ export async function createFeedback(
   if (!created) return { ok: false, error: 'The feedback item was not created.' };
 
   return { ok: true, data: { feedback: withKey(app.item_key, created) } };
+}
+
+// MAJOR.MINOR.PATCH with optional pre-release and build metadata (semver.org).
+const SEMVER_PATTERN =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
+const UNIQUE_VIOLATION = '23505';
+
+/**
+ * Creates a new planned release for an app, exactly as the admin UI does when a
+ * version is first entered in the release picker (useReleases.assignFeedbackRelease):
+ * one release_groups row (app_id, semver; no title/notes - the UI has no fields for
+ * them), plus the default release_group_platforms row the
+ * seed_release_group_platform_defaults trigger adds ('all' for a multi-platform app,
+ * the only platform otherwise). Each extra platform named in 'platforms' gets its own
+ * planned row, like picking that platform in the UI. Every row is 'planned' with no
+ * released_at; nothing is ever marked released here. An existing version is refused
+ * without any write. No e-mail.
+ */
+export async function createRelease(
+  serviceClient: SupabaseLike,
+  input: { app: string; version: string; platforms?: string[] }
+): Promise<ToolOutcome> {
+  const semver = input.version.trim();
+  if (!SEMVER_PATTERN.test(semver)) {
+    return {
+      ok: false,
+      error: `Invalid version '${input.version}'. Use semver MAJOR.MINOR.PATCH, e.g. '2.8.3' (no 'v' prefix).`,
+    };
+  }
+
+  const { data: app, error: appError } = await serviceClient
+    .from('apps')
+    .select('id, name, slug, item_key, platforms')
+    .eq('slug', input.app)
+    .maybeSingle();
+  throwIfError(appError);
+  if (!app) return { ok: false, error: UNKNOWN_APP(input.app) };
+
+  // Mirrors validate_release_group_platform: an app needs platforms, and 'all'
+  // is only valid for an app with more than one.
+  const appPlatforms: string[] = app.platforms ?? [];
+  if (appPlatforms.length === 0) {
+    return { ok: false, error: `App '${input.app}' has no platforms configured; a release needs at least one.` };
+  }
+  const defaultPlatform = appPlatforms.length > 1 ? ALL_PLATFORMS : appPlatforms[0];
+  const allowed = appPlatforms.length > 1 ? [ALL_PLATFORMS, ...appPlatforms] : [...appPlatforms];
+  const requested = (input.platforms ?? []).map((p) => p.trim()).filter((p) => p.length > 0);
+  const unknown = requested.filter((p) => !allowed.includes(p));
+  if (unknown.length > 0) {
+    return {
+      ok: false,
+      error: `Unknown platform(s) ${unknown.join(', ')}. Allowed: ${allowed.join(', ')}.`,
+    };
+  }
+
+  const duplicate = () => ({
+    ok: false as const,
+    error: `Release '${semver}' already exists for app '${input.app}'. Use get_version_plan to inspect it or set_version to assign items to it.`,
+  });
+
+  const { data: existing, error: existingError } = await serviceClient
+    .from('release_groups')
+    .select('id')
+    .eq('app_id', app.id)
+    .eq('semver', semver)
+    .maybeSingle();
+  throwIfError(existingError);
+  if (existing) return duplicate();
+
+  const { data: group, error: insertError } = await serviceClient
+    .from('release_groups')
+    .insert({ app_id: app.id, semver })
+    .select('id, semver, title, notes, created_at')
+    .maybeSingle();
+  if (insertError && (insertError as { code?: string }).code === UNIQUE_VIOLATION) {
+    // Lost a race with a concurrent create: the row is someone else's, leave it alone.
+    return duplicate();
+  }
+  throwIfError(insertError);
+  if (!group) return { ok: false, error: 'The release was not created.' };
+
+  // The trigger already seeds the default row; writing it again with
+  // ignoreDuplicates (ON CONFLICT DO NOTHING) only guarantees it exists.
+  const platformRows = Array.from(new Set([defaultPlatform, ...requested]));
+  for (const platform of platformRows) {
+    const { error: platformError } = await serviceClient
+      .from('release_group_platforms')
+      .upsert(
+        { release_group_id: group.id, platform, version: semver, status: 'planned', released_at: null },
+        { onConflict: 'release_group_id,platform', ignoreDuplicates: true }
+      );
+    throwIfError(platformError);
+  }
+
+  const { data: platforms, error: platformsError } = await serviceClient
+    .from('release_group_platforms')
+    .select('platform, version, status, released_at')
+    .eq('release_group_id', group.id)
+    .order('platform');
+  throwIfError(platformsError);
+
+  return {
+    ok: true,
+    data: {
+      app: { id: app.id, name: app.name, slug: app.slug, item_key: app.item_key },
+      release: {
+        semver: group.semver,
+        title: group.title,
+        notes: group.notes,
+        created_at: group.created_at,
+      },
+      platforms: platforms ?? [],
+    },
+  };
 }

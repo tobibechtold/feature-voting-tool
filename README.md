@@ -177,9 +177,9 @@ Run these checks in order:
 The `mcp-server` edge function exposes the feedback data to AI agents over the
 Model Context Protocol (streamable HTTP). Agents can list apps, fetch every
 bug/feature planned for a version (including per-platform targets), scan
-open feedback for duplicates or already-fixed bugs, update item statuses, and
+open feedback for duplicates or already-fixed bugs, update item statuses and
 post admin comments (both with the same submitter/commenter notifications as
-the admin UI).
+the admin UI), and create planned releases and assign items to them.
 
 Feedback items are identified by their key (e.g. `INTAKE-42`, the app's
 `item_key` plus the item number); tools that take an item accept the key or

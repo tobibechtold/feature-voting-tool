@@ -8,6 +8,7 @@ import { extractBearerToken, sha256Hex } from "./auth.ts";
 import {
   addComment,
   createFeedback,
+  createRelease,
   getFeedback,
   getVersionPlan,
   listApps,
@@ -135,9 +136,23 @@ function buildServer(
   );
 
   server.registerTool(
+    "create_release",
+    {
+      description: "Create a new planned release (version) for an app, as the admin UI does when a version is first entered: a release with no title/notes and a planned platform row ('all' for a multi-platform app, the only platform otherwise). Pass 'platforms' to also add planned rows for specific platforms. Never marks anything released and sends no e-mail. Refused if the version already exists. Then use set_version to assign items to it.",
+      inputSchema: {
+        app: z.string().describe("App slug (see list_apps)"),
+        version: z.string().describe("Semver MAJOR.MINOR.PATCH of the new release, e.g. '2.8.3'"),
+        platforms: z.array(z.string()).optional().describe("Extra planned platform rows, e.g. ['ios']; omit for the default"),
+      },
+    },
+    async (input: { app: string; version: string; platforms?: string[] }) =>
+      toToolResult(await createRelease(serviceClient, input))
+  );
+
+  server.registerTool(
     "set_version",
     {
-      description: "Assign a feedback item to a release version, as the admin UI's release picker does. The release must already exist for the item's app (see get_version_plan). Platforms default to every platform of the app for a feature and to the item's own platform for a bug; pass 'platforms' to override (app platform names or 'all'). Does not change the status and sends no e-mail.",
+      description: "Assign a feedback item to a release version, as the admin UI's release picker does. The release must already exist for the item's app (see get_version_plan; create it with create_release). Platforms default to every platform of the app for a feature and to the item's own platform for a bug; pass 'platforms' to override (app platform names or 'all'). Does not change the status and sends no e-mail.",
       inputSchema: {
         id: z.string().describe("Feedback item key (e.g. 'INTAKE-42') or UUID"),
         version: z.string().describe("Semver of an existing release, e.g. '1.3.0'"),

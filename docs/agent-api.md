@@ -78,9 +78,25 @@ one release target per platform, the release's platform row kept (a released
 platform stays released), and the legacy `version` column mirrored. Platform
 default when `platforms` is omitted: every platform of the app for a
 `feature`, the item's own platform for a `bug`. An unknown version is refused
-and the existing versions are listed — releases are created in the admin UI,
-never by an agent. Does not change the status and sends no e-mail; combine
-with `update_status` for "shipped in 1.3.0".
+and the existing versions are listed; create a missing release with
+`create_release` first. Does not change the status and sends no e-mail;
+combine with `update_status` for "shipped in 1.3.0".
+
+### create_release
+Arguments: `app` (slug), `version` (semver `MAJOR.MINOR.PATCH`, optional
+pre-release/build suffix, no `v` prefix, e.g. `2.8.3`), optional `platforms`
+(array of the app's platform names, or `all` for a multi-platform app).
+Creates a new **planned** release exactly as the admin UI does when a version
+is first entered in the release picker: a release row with no title or notes,
+plus the default planned platform row (`all` for a multi-platform app, the
+app's only platform otherwise). Each platform listed in `platforms` gets an
+additional planned row. Nothing is ever marked released (publish it in the
+admin Changelog) and no e-mail is sent. A version that already exists for the
+app is refused without any change. Returns the release and its platform rows
+in the same shape as `get_version_plan`.
+
+Typical use: "Plan Intake 2.8.3 with INTAKE-12 and INTAKE-15" - the agent
+calls `create_release` once, then `set_version` for each item.
 
 ### add_comment
 Arguments: `id` (item key or uuid), `content` (max 5000 chars).
@@ -93,4 +109,5 @@ emails as for admin comments written in the UI; the response includes
 
 - Responses are JSON in a text content block.
 - Submitter and commenter email addresses are never included.
-- Tokens grant read access plus status-update and comment write access.
+- Tokens grant read access plus write access for status updates, comments,
+  new feedback items, release assignment and creating planned releases.
