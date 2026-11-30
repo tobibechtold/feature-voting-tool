@@ -10,6 +10,7 @@ import { useCommentCount } from '@/hooks/useComments';
 import { normalizePlatformLabel } from '@/lib/platforms';
 import { formatItemKey } from '@/lib/itemKey';
 import { ItemKeyLabel } from '@/components/ItemKeyLabel';
+import { toPlainText } from '@/lib/richText';
 
 interface FeedbackCardProps {
   item: FeedbackItem;
@@ -79,7 +80,7 @@ export function FeedbackCard({
             </h3>
             
             <p className="text-sm text-muted-foreground line-clamp-2">
-              {item.description}
+              {toPlainText(item.description)}
             </p>
             
             {/* Footer: heart + comments together on left */}

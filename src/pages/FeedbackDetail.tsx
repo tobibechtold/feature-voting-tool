@@ -46,6 +46,7 @@ import { FeedbackStatus } from '@/types';
 import { formatDistanceToNow } from 'date-fns';
 import { de, enUS } from 'date-fns/locale';
 import { normalizePlatformLabel } from '@/lib/platforms';
+import { RichText } from '@/components/RichText';
 import { ItemKeyLabel } from '@/components/ItemKeyLabel';
 
 export default function FeedbackDetail() {
@@ -357,9 +358,7 @@ export default function FeedbackDetail() {
                   {app && <ItemKeyLabel appKey={app.item_key} number={item.number} className="block mb-1" />}
                   <h1 className="text-2xl font-bold mb-4">{item.title}</h1>
                     
-                  <p className="text-muted-foreground whitespace-pre-wrap">
-                    {item.description}
-                  </p>
+                  <RichText text={item.description} className="text-muted-foreground" />
 
                   {/* Attached screenshots */}
                   {attachments && attachments.length > 0 && (
@@ -545,7 +544,7 @@ export default function FeedbackDetail() {
                               })}
                             </span>
                           </div>
-                          <p className="text-muted-foreground">{comment.content}</p>
+                          <RichText text={comment.content} className="text-muted-foreground" />
                         </div>
                         
                         {/* Admin can delete user comments */}

@@ -12,6 +12,7 @@ import { formatItemKey } from '@/lib/itemKey';
 import { ItemKeyLabel } from '@/components/ItemKeyLabel';
 import { cn } from '@/lib/utils';
 import type { FeedbackItem } from '@/types';
+import { toPlainText } from '@/lib/richText';
 
 interface RoadmapCardProps {
   item: FeedbackItem;
@@ -111,7 +112,7 @@ export function RoadmapCard({
               <div className="font-semibold text-foreground transition-colors hover:text-primary line-clamp-1">
                 {item.title}
               </div>
-              <div className="mt-1 text-sm text-muted-foreground line-clamp-2">{item.description}</div>
+              <div className="mt-1 text-sm text-muted-foreground line-clamp-2">{toPlainText(item.description)}</div>
             </Link>
 
             <div className="flex items-center gap-4 mt-1">
