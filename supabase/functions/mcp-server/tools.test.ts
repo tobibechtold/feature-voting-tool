@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { FEEDBACK_COLUMNS, addComment, createFeedback, getFeedback, getVersionPlan, listApps, listFeedback, resolveFeedbackRef, resolveTargetPlatforms, setVersion, updateStatus } from './tools';
+import { FEEDBACK_COLUMNS, MAX_ATTACHMENT_BYTES, addAttachment, addComment, createFeedback, createRelease, getFeedback, getVersionPlan, decodeImage, listApps, listFeedback, resolveFeedbackRef, resolveTargetPlatforms, setVersion, updateStatus } from './tools';
 
 type QueryResult = { data: unknown; error: Error | null };
 
@@ -625,7 +625,7 @@ describe('setVersion', () => {
     const outcome = await setVersion(client, 'MYAPP-7', '9.9.9');
 
     expect(outcome.ok).toBe(false);
-    if (!outcome.ok) expect(outcome.error).toBe("No release '9.9.9' for this app. Available versions: 2.6.1, 2.6.0. Create new releases in the admin UI.");
+    if (!outcome.ok) expect(outcome.error).toBe("No release '9.9.9' for this app. Available versions: 2.6.1, 2.6.0. Create a new release with create_release.");
     expect(client.from).not.toHaveBeenCalledWith('feedback_release_targets');
   });
 
@@ -735,5 +735,359 @@ describe('createFeedback', () => {
     const outcome = await createFeedback(client, { app: 'nope', type: 'bug', title: 'T', description: 'D' });
 
     expect(outcome).toEqual({ ok: false, error: "No app with slug 'nope'. Use list_apps to see valid slugs." });
+  });
+});
+
+describe('createRelease', () => {
+  const MULTI_APP = { ...APP, platforms: ['ios', 'android'] };
+  const GROUP = { id: 'rg-new', semver: '2.8.3', title: null, notes: null, created_at: '2026-11-30T00:00:00Z' };
+
+  function argOf(builder: ReturnType<typeof createBuilder>, method: string): unknown[] | undefined {
+    return builder.calls.find(([m]: [string, unknown[]]) => m === method)?.[1];
+  }
+
+  function clientFor(app: unknown, opts: { existing?: unknown; platformRows?: unknown[]; extraUpserts?: number } = {}) {
+    const upserts = Array.from({ length: 1 + (opts.extraUpserts ?? 0) }, () => createBuilder({ data: null, error: null }));
+    const builders = {
+      apps: [createBuilder({ data: app, error: null })],
+      release_groups: [
+        createBuilder({ data: opts.existing ?? null, error: null }),
+        createBuilder({ data: GROUP, error: null }),
+      ],
+      release_group_platforms: [
+        ...upserts,
+        createBuilder({ data: opts.platformRows ?? [], error: null }),
+      ],
+    };
+    return { client: createClient(builders), builders };
+  }
+
+  it('creates a planned release with the default all row for a multi-platform app', async () => {
+    const rows = [{ platform: 'all', version: '2.8.3', status: 'planned', released_at: null }];
+    const { client, builders } = clientFor(MULTI_APP, { platformRows: rows });
+
+    const outcome = await createRelease(client, { app: 'my-app', version: ' 2.8.3 ' });
+
+    expect(outcome).toEqual({
+      ok: true,
+      data: {
+        app: APP,
+        release: { semver: '2.8.3', title: null, notes: null, created_at: '2026-11-30T00:00:00Z' },
+        platforms: rows,
+      },
+    });
+    // Same release_groups row the admin UI's upsert writes: app and semver only.
+    expect(argOf(builders.release_groups[1], 'insert')).toEqual([{ app_id: 'app-1', semver: '2.8.3' }]);
+    expect(builders.release_groups[1].upsert).not.toHaveBeenCalled();
+    expect(argOf(builders.release_group_platforms[0], 'upsert')).toEqual([
+      { release_group_id: 'rg-new', platform: 'all', version: '2.8.3', status: 'planned', released_at: null },
+      { onConflict: 'release_group_id,platform', ignoreDuplicates: true },
+    ]);
+    expect(eqArgsOf(builders.release_group_platforms[1])).toContainEqual(['release_group_id', 'rg-new']);
+  });
+
+  it('uses the only platform as the default row of a single-platform app', async () => {
+    const { client, builders } = clientFor({ ...APP, platforms: ['ios'] });
+
+    const outcome = await createRelease(client, { app: 'my-app', version: '1.0.0' });
+
+    expect(outcome.ok).toBe(true);
+    expect(argOf(builders.release_group_platforms[0], 'upsert')?.[0]).toMatchObject({ platform: 'ios', status: 'planned' });
+  });
+
+  it('adds a planned row per requested platform next to the default one', async () => {
+    const { client, builders } = clientFor(MULTI_APP, { extraUpserts: 1 });
+
+    const outcome = await createRelease(client, { app: 'my-app', version: '2.8.3', platforms: ['ios', 'ios', 'all'] });
+
+    expect(outcome.ok).toBe(true);
+    const written = builders.release_group_platforms.slice(0, 2).map((b) => argOf(b, 'upsert')?.[0]);
+    expect(written).toEqual([
+      { release_group_id: 'rg-new', platform: 'all', version: '2.8.3', status: 'planned', released_at: null },
+      { release_group_id: 'rg-new', platform: 'ios', version: '2.8.3', status: 'planned', released_at: null },
+    ]);
+  });
+
+  it('refuses an existing version without writing anything', async () => {
+    const { client, builders } = clientFor(MULTI_APP, { existing: { id: 'rg-old' } });
+
+    const outcome = await createRelease(client, { app: 'my-app', version: '2.8.3' });
+
+    expect(outcome).toEqual({
+      ok: false,
+      error: "Release '2.8.3' already exists for app 'my-app'. Use get_version_plan to inspect it or set_version to assign items to it.",
+    });
+    expect(builders.release_groups[1].insert).not.toHaveBeenCalled();
+    expect(client.from).not.toHaveBeenCalledWith('release_group_platforms');
+  });
+
+  it('reports a duplicate created concurrently (unique violation) without further writes', async () => {
+    const clash = Object.assign(new Error('duplicate key value'), { code: '23505' });
+    const client = createClient({
+      apps: [createBuilder({ data: MULTI_APP, error: null })],
+      release_groups: [createBuilder({ data: null, error: null }), createBuilder({ data: null, error: clash })],
+    });
+
+    const outcome = await createRelease(client, { app: 'my-app', version: '2.8.3' });
+
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) expect(outcome.error).toContain('already exists');
+    expect(client.from).not.toHaveBeenCalledWith('release_group_platforms');
+  });
+
+  it('rejects versions that are not semver without querying', async () => {
+    const client = createClient({});
+
+    for (const version of ['', '2.8', 'v2.8.3', '2.8.3.1', '02.8.3', 'latest']) {
+      const outcome = await createRelease(client, { app: 'my-app', version });
+      expect(outcome.ok).toBe(false);
+      if (!outcome.ok) expect(outcome.error).toContain('semver');
+    }
+    expect(client.from).not.toHaveBeenCalled();
+  });
+
+  it('accepts pre-release and build metadata', async () => {
+    const { client } = clientFor(MULTI_APP);
+
+    expect((await createRelease(client, { app: 'my-app', version: '3.0.0-beta.1+42' })).ok).toBe(true);
+  });
+
+  it('rejects unknown platforms and all for a single-platform app before writing', async () => {
+    const multi = clientFor(MULTI_APP);
+    expect(await createRelease(multi.client, { app: 'my-app', version: '2.8.3', platforms: ['web'] }))
+      .toEqual({ ok: false, error: 'Unknown platform(s) web. Allowed: all, ios, android.' });
+    expect(multi.client.from).not.toHaveBeenCalledWith('release_groups');
+
+    const single = clientFor({ ...APP, platforms: ['ios'] });
+    expect(await createRelease(single.client, { app: 'my-app', version: '2.8.3', platforms: ['all'] }))
+      .toEqual({ ok: false, error: 'Unknown platform(s) all. Allowed: ios.' });
+    expect(single.client.from).not.toHaveBeenCalledWith('release_groups');
+  });
+
+  it('refuses an app without platforms', async () => {
+    const { client } = clientFor({ ...APP, platforms: [] });
+
+    const outcome = await createRelease(client, { app: 'my-app', version: '2.8.3' });
+
+    expect(outcome.ok).toBe(false);
+    expect(client.from).not.toHaveBeenCalledWith('release_groups');
+  });
+
+  it('returns a helpful error for an unknown app slug', async () => {
+    const { client } = clientFor(null);
+
+    const outcome = await createRelease(client, { app: 'nope', version: '2.8.3' });
+
+    expect(outcome).toEqual({ ok: false, error: "No app with slug 'nope'. Use list_apps to see valid slugs." });
+  });
+});
+
+// Minimal valid file headers for each supported type.
+const PNG_BYTES = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00];
+const JPEG_BYTES = [0xff, 0xd8, 0xff, 0xe0, 0x00];
+const GIF_BYTES = [...'GIF89a'].map((c) => c.charCodeAt(0));
+const WEBP_BYTES = [...'RIFF\x00\x00\x00\x00WEBPVP8 '].map((c) => c.charCodeAt(0));
+const b64 = (bytes: number[]) => Buffer.from(bytes).toString('base64');
+
+function createStorage(opts: { uploadError?: Error | null } = {}) {
+  const bucket = {
+    upload: vi.fn(async () => ({ data: {}, error: opts.uploadError ?? null })),
+    getPublicUrl: vi.fn((path: string) => ({
+      data: { publicUrl: `https://example.supabase.co/storage/v1/object/public/feedback-attachments/${path}` },
+    })),
+    remove: vi.fn(async () => ({ data: null, error: null })),
+  };
+  return { bucket, storage: { from: vi.fn(() => bucket) } };
+}
+
+describe('decodeImage', () => {
+  it('accepts each supported type, with or without a data URL prefix', () => {
+    for (const [type, bytes] of [
+      ['image/png', PNG_BYTES], ['image/jpeg', JPEG_BYTES], ['image/gif', GIF_BYTES], ['image/webp', WEBP_BYTES],
+    ] as Array<[string, number[]]>) {
+      const plain = decodeImage({ data: b64(bytes), content_type: type });
+      expect(plain.ok).toBe(true);
+      const prefixed = decodeImage({ data: `data:${type};base64,${b64(bytes)}`, content_type: type });
+      expect(prefixed.ok).toBe(true);
+      if (prefixed.ok) expect(Array.from(prefixed.image.bytes)).toEqual(bytes);
+    }
+  });
+
+  it('rejects other content types such as svg and html', () => {
+    for (const type of ['image/svg+xml', 'text/html', 'application/pdf']) {
+      const outcome = decodeImage({ data: b64(PNG_BYTES), content_type: type });
+      expect(outcome.ok).toBe(false);
+      if (!outcome.ok) expect(outcome.error).toContain('Unsupported content type');
+    }
+  });
+
+  it('rejects bytes that do not match the declared type', () => {
+    const outcome = decodeImage({ data: b64([...'<script>alert(1)</script>'].map((c) => c.charCodeAt(0))), content_type: 'image/png' });
+    expect(outcome).toEqual({ ok: false, error: 'Image data is not a image/png file.' });
+  });
+
+  it('rejects invalid base64, empty data and a mismatching data URL type', () => {
+    expect(decodeImage({ data: 'not base64!!', content_type: 'image/png' }).ok).toBe(false);
+    expect(decodeImage({ data: '  ', content_type: 'image/png' }).ok).toBe(false);
+    expect(decodeImage({ data: `data:image/gif;base64,${b64(PNG_BYTES)}`, content_type: 'image/png' }).ok).toBe(false);
+  });
+
+  it('rejects images over 5 MB without decoding them', () => {
+    const big = 'A'.repeat(Math.ceil((MAX_ATTACHMENT_BYTES + 3) / 3) * 4);
+    const outcome = decodeImage({ data: big, content_type: 'image/png' });
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) expect(outcome.error).toContain('too large');
+  });
+});
+
+describe('addAttachment', () => {
+  it('uploads like the web form, records the row and returns the public URL', async () => {
+    const { bucket, storage } = createStorage();
+    const row = { id: 'att-1', image_url: 'https://example/x.png', created_at: '2026-11-30T00:00:00Z' };
+    const attachmentsBuilders = [
+      createBuilder({ data: [{ id: 'old' }], error: null }),
+      createBuilder({ data: row, error: null }),
+    ];
+    const client = {
+      ...createClient({
+        apps: [createBuilder({ data: REF_APP, error: null })],
+        feedback: [createBuilder({ data: REF_ROW, error: null })],
+        feedback_attachments: attachmentsBuilders,
+      }),
+      storage,
+    };
+
+    const outcome = await addAttachment(client, 'MYAPP-7', { data: b64(PNG_BYTES), content_type: 'image/png' });
+
+    expect(outcome).toEqual({ ok: true, data: { feedback: { id: 'f-1', key: 'MYAPP-7' }, attachment: row } });
+    expect(storage.from).toHaveBeenCalledWith('feedback-attachments');
+    const [path, body, options] = bucket.upload.mock.calls[0] as unknown as [string, Uint8Array, unknown];
+    expect(path).toMatch(/^screenshots\/f-1-1-\d+\.png$/);
+    expect(Array.from(body)).toEqual(PNG_BYTES);
+    expect(options).toEqual({ contentType: 'image/png', cacheControl: '3600', upsert: false });
+    expect(attachmentsBuilders[1].insert).toHaveBeenCalledWith({
+      feedback_id: 'f-1',
+      image_url: `https://example.supabase.co/storage/v1/object/public/feedback-attachments/${path}`,
+    });
+  });
+
+  it('validates the image before resolving the item or uploading', async () => {
+    const { bucket, storage } = createStorage();
+    const client = { ...createClient({}), storage };
+
+    const outcome = await addAttachment(client, 'MYAPP-7', { data: b64(PNG_BYTES), content_type: 'image/svg+xml' });
+
+    expect(outcome.ok).toBe(false);
+    expect(client.from).not.toHaveBeenCalled();
+    expect(bucket.upload).not.toHaveBeenCalled();
+  });
+
+  it('returns the unknown-item error without uploading', async () => {
+    const { bucket, storage } = createStorage();
+    const client = { ...createClient({ apps: [createBuilder({ data: null, error: null })] }), storage };
+
+    const outcome = await addAttachment(client, 'NOPE-1', { data: b64(PNG_BYTES), content_type: 'image/png' });
+
+    expect(outcome).toEqual({ ok: false, error: "No feedback item 'NOPE-1'. Use list_feedback to find valid keys." });
+    expect(bucket.upload).not.toHaveBeenCalled();
+  });
+
+  it('removes the uploaded file when the row cannot be written', async () => {
+    const { bucket, storage } = createStorage();
+    const client = {
+      ...createClient({
+        apps: [createBuilder({ data: REF_APP, error: null })],
+        feedback: [createBuilder({ data: REF_ROW, error: null })],
+        feedback_attachments: [
+          createBuilder({ data: [], error: null }),
+          createBuilder({ data: null, error: new Error('insert failed') }),
+        ],
+      }),
+      storage,
+    };
+
+    await expect(addAttachment(client, 'MYAPP-7', { data: b64(JPEG_BYTES), content_type: 'image/jpeg' }))
+      .rejects.toThrow('insert failed');
+    expect(bucket.remove).toHaveBeenCalledWith([expect.stringMatching(/^screenshots\/f-1-0-\d+\.jpg$/)]);
+  });
+});
+
+describe('createFeedback with attachments', () => {
+  const APP_ROW = { ...APP, platforms: ['ios', 'android'] };
+  const CREATED = {
+    id: 'f-new', number: 762, type: 'bug', title: 'T', description: 'D',
+    status: 'open', vote_count: 0, platform: 'ios', version: null, created_at: '2026-11-18T00:00:00Z',
+  };
+
+  it('stores each image with its index and returns the URLs', async () => {
+    const { bucket, storage } = createStorage();
+    const client = {
+      ...createClient({
+        apps: [createBuilder({ data: APP_ROW, error: null })],
+        feedback: [createBuilder({ data: CREATED, error: null })],
+        feedback_attachments: [createBuilder({ data: { id: 'a', image_url: 'u1', created_at: 'c' }, error: null })],
+      }),
+      storage,
+    };
+
+    const outcome = await createFeedback(client, {
+      app: 'my-app', type: 'bug', title: 'T', description: 'D', platform: 'ios',
+      attachments: [
+        { data: b64(PNG_BYTES), content_type: 'image/png' },
+        { data: b64(GIF_BYTES), content_type: 'image/gif' },
+      ],
+    });
+
+    expect(outcome.ok).toBe(true);
+    if (outcome.ok) expect((outcome.data as { attachments: string[] }).attachments).toEqual(['u1', 'u1']);
+    const paths = bucket.upload.mock.calls.map((call) => (call as unknown as [string])[0]);
+    expect(paths[0]).toMatch(/^screenshots\/f-new-0-\d+\.png$/);
+    expect(paths[1]).toMatch(/^screenshots\/f-new-1-\d+\.gif$/);
+  });
+
+  it('rejects an invalid attachment before creating the item', async () => {
+    const { storage } = createStorage();
+    const client = { ...createClient({}), storage };
+
+    const outcome = await createFeedback(client, {
+      app: 'my-app', type: 'bug', title: 'T', description: 'D', platform: 'ios',
+      attachments: [{ data: b64(PNG_BYTES), content_type: 'image/png' }, { data: 'xx', content_type: 'image/png' }],
+    });
+
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) expect(outcome.error).toMatch(/^Attachment 2: /);
+    expect(client.from).not.toHaveBeenCalled();
+  });
+
+  it('rejects more than five attachments', async () => {
+    const client = createClient({});
+    const one = { data: b64(PNG_BYTES), content_type: 'image/png' };
+
+    const outcome = await createFeedback(client, {
+      app: 'my-app', type: 'feature', title: 'T', description: 'D', attachments: Array(6).fill(one),
+    });
+
+    expect(outcome).toEqual({ ok: false, error: 'Too many attachments (max 5).' });
+  });
+
+  it('keeps the item and reports a failed upload', async () => {
+    const { storage } = createStorage({ uploadError: new Error('bucket down') });
+    const client = {
+      ...createClient({
+        apps: [createBuilder({ data: APP_ROW, error: null })],
+        feedback: [createBuilder({ data: CREATED, error: null })],
+      }),
+      storage,
+    };
+
+    const outcome = await createFeedback(client, {
+      app: 'my-app', type: 'bug', title: 'T', description: 'D', platform: 'ios',
+      attachments: [{ data: b64(PNG_BYTES), content_type: 'image/png' }],
+    });
+
+    expect(outcome.ok).toBe(true);
+    if (outcome.ok) {
+      expect(outcome.data).toMatchObject({ attachments: [], attachment_errors: ['Attachment 1: bucket down'] });
+    }
   });
 });

@@ -61,6 +61,30 @@ Arguments: `id` (item key such as `INTAKE-42`, or uuid). Returns one item
 (`content`, `is_admin`, `created_at`) and attachment image URLs.
 This is also how agents read a ticket's comment thread.
 
+### create_feedback
+Arguments: `app` (slug), `type` (`bug|feature`), `title` (max 200 chars),
+`description` (max 10000 chars), optional `platform` (required for a bug of
+a multi-platform app; ignored for a feature), optional `status` (default
+`open`), optional `attachments` (array of `{ data, content_type }`, see
+`add_attachment`; max 5).
+Files a new item as the admin: no vote, no submitter e-mail, no e-mail sent.
+Every attachment is validated before the item is created. Returns the item
+with its `key`, plus `attachments` (public URLs) when images were given; an
+upload that fails after the item exists is listed in `attachment_errors`
+instead of undoing the item (like the web form).
+
+### add_attachment
+Arguments: `id` (item key or uuid), `data` (base64 image bytes; a
+`data:image/...;base64,` prefix is accepted), `content_type`
+(`image/png|image/jpeg|image/webp|image/gif`).
+Stores the image exactly like a web-form screenshot: bucket
+`feedback-attachments`, path `screenshots/<feedbackId>-<n>-<timestamp>.<ext>`,
+plus a `feedback_attachments` row with the public URL. Limit: 5 MB decoded
+per image (the web form's limit). The bytes must match the declared type;
+SVG, HTML and other types are refused. Sends no e-mail. Returns the
+attachment (`id`, `image_url`, `created_at`); `get_feedback` lists the URL
+afterwards.
+
 ### update_status
 Arguments: `id` (item key or uuid), `status`
 (`open|planned|progress|completed|wont_do`).
@@ -78,9 +102,25 @@ one release target per platform, the release's platform row kept (a released
 platform stays released), and the legacy `version` column mirrored. Platform
 default when `platforms` is omitted: every platform of the app for a
 `feature`, the item's own platform for a `bug`. An unknown version is refused
-and the existing versions are listed — releases are created in the admin UI,
-never by an agent. Does not change the status and sends no e-mail; combine
-with `update_status` for "shipped in 1.3.0".
+and the existing versions are listed; create a missing release with
+`create_release` first. Does not change the status and sends no e-mail;
+combine with `update_status` for "shipped in 1.3.0".
+
+### create_release
+Arguments: `app` (slug), `version` (semver `MAJOR.MINOR.PATCH`, optional
+pre-release/build suffix, no `v` prefix, e.g. `2.8.3`), optional `platforms`
+(array of the app's platform names, or `all` for a multi-platform app).
+Creates a new **planned** release exactly as the admin UI does when a version
+is first entered in the release picker: a release row with no title or notes,
+plus the default planned platform row (`all` for a multi-platform app, the
+app's only platform otherwise). Each platform listed in `platforms` gets an
+additional planned row. Nothing is ever marked released (publish it in the
+admin Changelog) and no e-mail is sent. A version that already exists for the
+app is refused without any change. Returns the release and its platform rows
+in the same shape as `get_version_plan`.
+
+Typical use: "Plan Intake 2.8.3 with INTAKE-12 and INTAKE-15" - the agent
+calls `create_release` once, then `set_version` for each item.
 
 ### add_comment
 Arguments: `id` (item key or uuid), `content` (max 5000 chars).
@@ -93,4 +133,6 @@ emails as for admin comments written in the UI; the response includes
 
 - Responses are JSON in a text content block.
 - Submitter and commenter email addresses are never included.
-- Tokens grant read access plus status-update and comment write access.
+- Tokens grant read access plus write access for status updates, comments,
+  new feedback items, image attachments, release assignment and creating
+  planned releases.

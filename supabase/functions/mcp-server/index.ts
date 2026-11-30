@@ -6,14 +6,17 @@ import { toFetchResponse, toReqRes } from "npm:fetch-to-node@^2.1.0";
 import { z } from "npm:zod@^3.24.0";
 import { extractBearerToken, sha256Hex } from "./auth.ts";
 import {
+  addAttachment,
   addComment,
   createFeedback,
+  createRelease,
   getFeedback,
   getVersionPlan,
   listApps,
   listFeedback,
   setVersion,
   updateStatus,
+  type SupabaseWithStorage,
   type ToolOutcome,
 } from "./tools.ts";
 
@@ -29,6 +32,12 @@ const corsHeaders = {
 
 const FEEDBACK_STATUSES = ["open", "planned", "progress", "completed", "wont_do"] as const;
 const FEEDBACK_TYPES = ["feature", "bug"] as const;
+const IMAGE_CONTENT_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"] as const;
+
+const attachmentSchema = z.object({
+  data: z.string().describe("Base64 image bytes (a 'data:image/...;base64,' prefix is accepted); max 5 MB decoded"),
+  content_type: z.enum(IMAGE_CONTENT_TYPES).describe("Image type: image/png, image/jpeg, image/webp or image/gif"),
+});
 
 async function sendNotificationPayload(payload: unknown): Promise<void> {
   const response = await fetch(`${SUPABASE_URL}/functions/v1/send-notification`, {
@@ -107,7 +116,7 @@ function buildServer(
   server.registerTool(
     "create_feedback",
     {
-      description: "File a new bug or feature request as the admin (e.g. from a support e-mail). Records no vote and no submitter e-mail and sends no e-mail. A bug needs one of the app's platforms (defaults to the only one for a single-platform app); a feature has none. Check list_feedback for duplicates first. Returns the new item with its key.",
+      description: "File a new bug or feature request as the admin (e.g. from a support e-mail). Records no vote and no submitter e-mail and sends no e-mail. A bug needs one of the app's platforms (defaults to the only one for a single-platform app); a feature has none. Optional 'attachments' (max 5 images, 5 MB each) are stored like web-form screenshots. Check list_feedback for duplicates first. Returns the new item with its key (and attachment URLs).",
       inputSchema: {
         app: z.string().describe("App slug (see list_apps)"),
         type: z.enum(FEEDBACK_TYPES).describe("'bug' or 'feature'"),
@@ -115,10 +124,32 @@ function buildServer(
         description: z.string().describe("Full description (max 10000 characters)"),
         platform: z.string().optional().describe("Platform for a bug, e.g. 'ios'; ignored for a feature"),
         status: z.enum(FEEDBACK_STATUSES).optional().describe("Initial status, default 'open'"),
+        attachments: z.array(attachmentSchema).max(5).optional().describe("Screenshots to attach (max 5)"),
       },
     },
-    async (input: { app: string; type: string; title: string; description: string; platform?: string; status?: string }) =>
-      toToolResult(await createFeedback(serviceClient, input))
+    async (input: {
+      app: string;
+      type: string;
+      title: string;
+      description: string;
+      platform?: string;
+      status?: string;
+      attachments?: Array<{ data: string; content_type: string }>;
+    }) => toToolResult(await createFeedback(serviceClient as unknown as SupabaseWithStorage, input))
+  );
+
+  server.registerTool(
+    "add_attachment",
+    {
+      description: "Attach an image (screenshot) to an existing feedback item, stored exactly like a web-form screenshot (bucket feedback-attachments, public URL). PNG, JPEG, WebP or GIF, max 5 MB decoded. Sends no e-mail. Returns the public URL; get_feedback lists it afterwards.",
+      inputSchema: {
+        id: z.string().describe("Feedback item key (e.g. 'INTAKE-42') or UUID"),
+        data: attachmentSchema.shape.data,
+        content_type: attachmentSchema.shape.content_type,
+      },
+    },
+    async ({ id, data, content_type }: { id: string; data: string; content_type: string }) =>
+      toToolResult(await addAttachment(serviceClient as unknown as SupabaseWithStorage, id, { data, content_type }))
   );
 
   server.registerTool(
@@ -135,9 +166,23 @@ function buildServer(
   );
 
   server.registerTool(
+    "create_release",
+    {
+      description: "Create a new planned release (version) for an app, as the admin UI does when a version is first entered: a release with no title/notes and a planned platform row ('all' for a multi-platform app, the only platform otherwise). Pass 'platforms' to also add planned rows for specific platforms. Never marks anything released and sends no e-mail. Refused if the version already exists. Then use set_version to assign items to it.",
+      inputSchema: {
+        app: z.string().describe("App slug (see list_apps)"),
+        version: z.string().describe("Semver MAJOR.MINOR.PATCH of the new release, e.g. '2.8.3'"),
+        platforms: z.array(z.string()).optional().describe("Extra planned platform rows, e.g. ['ios']; omit for the default"),
+      },
+    },
+    async (input: { app: string; version: string; platforms?: string[] }) =>
+      toToolResult(await createRelease(serviceClient, input))
+  );
+
+  server.registerTool(
     "set_version",
     {
-      description: "Assign a feedback item to a release version, as the admin UI's release picker does. The release must already exist for the item's app (see get_version_plan). Platforms default to every platform of the app for a feature and to the item's own platform for a bug; pass 'platforms' to override (app platform names or 'all'). Does not change the status and sends no e-mail.",
+      description: "Assign a feedback item to a release version, as the admin UI's release picker does. The release must already exist for the item's app (see get_version_plan; create it with create_release). Platforms default to every platform of the app for a feature and to the item's own platform for a bug; pass 'platforms' to override (app platform names or 'all'). Does not change the status and sends no e-mail.",
       inputSchema: {
         id: z.string().describe("Feedback item key (e.g. 'INTAKE-42') or UUID"),
         version: z.string().describe("Semver of an existing release, e.g. '1.3.0'"),
