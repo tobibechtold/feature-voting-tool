@@ -6,6 +6,20 @@ import { formatItemKey, isUuid, parseItemKey } from '../_shared/itemKey.ts';
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type SupabaseLike = { from(table: string): any };
 
+export type StorageBucketLike = {
+  upload(
+    path: string,
+    body: Uint8Array,
+    options: { contentType: string; cacheControl: string; upsert: boolean }
+  ): Promise<{ data: unknown; error: { message?: string } | Error | null }>;
+  getPublicUrl(path: string): { data: { publicUrl: string } };
+  remove(paths: string[]): Promise<{ data: unknown; error: unknown }>;
+};
+
+export type SupabaseWithStorage = SupabaseLike & {
+  storage: { from(bucket: string): StorageBucketLike };
+};
+
 export type ToolOutcome =
   | { ok: true; data: unknown }
   | { ok: false; error: string };
@@ -569,7 +583,7 @@ const MAX_DESCRIPTION_LENGTH = 10000;
  * feedback_assign_number trigger.
  */
 export async function createFeedback(
-  serviceClient: SupabaseLike,
+  serviceClient: SupabaseLike | SupabaseWithStorage,
   input: {
     app: string;
     type: string;
@@ -577,6 +591,7 @@ export async function createFeedback(
     description: string;
     platform?: string;
     status?: string;
+    attachments?: AttachmentInput[];
   }
 ): Promise<ToolOutcome> {
   const title = input.title.trim();
@@ -588,6 +603,18 @@ export async function createFeedback(
   if (description.length === 0) return { ok: false, error: 'Description must not be empty.' };
   if (description.length > MAX_DESCRIPTION_LENGTH) {
     return { ok: false, error: `Description too long (max ${MAX_DESCRIPTION_LENGTH} characters).` };
+  }
+
+  // Validate every image before anything is written.
+  const attachmentInputs = input.attachments ?? [];
+  if (attachmentInputs.length > MAX_ATTACHMENTS_PER_FEEDBACK) {
+    return { ok: false, error: `Too many attachments (max ${MAX_ATTACHMENTS_PER_FEEDBACK}).` };
+  }
+  const images: DecodedImage[] = [];
+  for (const [index, attachment] of attachmentInputs.entries()) {
+    const decoded = decodeImage(attachment);
+    if (!decoded.ok) return { ok: false, error: `Attachment ${index + 1}: ${decoded.error}` };
+    images.push(decoded.image);
   }
 
   const { data: app, error: appError } = await serviceClient
@@ -634,7 +661,30 @@ export async function createFeedback(
   throwIfError(insertError);
   if (!created) return { ok: false, error: 'The feedback item was not created.' };
 
-  return { ok: true, data: { feedback: withKey(app.item_key, created) } };
+  if (images.length === 0) {
+    return { ok: true, data: { feedback: withKey(app.item_key, created) } };
+  }
+
+  // Like the web form: the item exists even if an upload fails; report it.
+  const attachments: string[] = [];
+  const attachmentErrors: string[] = [];
+  for (const [index, image] of images.entries()) {
+    try {
+      const stored = await storeAttachment(serviceClient as SupabaseWithStorage, created.id, index, image);
+      attachments.push(stored.image_url);
+    } catch (err) {
+      attachmentErrors.push(`Attachment ${index + 1}: ${err instanceof Error ? err.message : 'upload failed'}`);
+    }
+  }
+
+  return {
+    ok: true,
+    data: {
+      feedback: withKey(app.item_key, created),
+      attachments,
+      ...(attachmentErrors.length > 0 ? { attachment_errors: attachmentErrors } : {}),
+    },
+  };
 }
 
 // MAJOR.MINOR.PATCH with optional pre-release and build metadata (semver.org).
@@ -750,4 +800,146 @@ export async function createRelease(
       platforms: platforms ?? [],
     },
   };
+}
+
+export const ATTACHMENT_BUCKET = 'feedback-attachments';
+// Same limits as the web submission form (CreateFeedbackDialog): 5 images, 5 MB each.
+export const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+export const MAX_ATTACHMENTS_PER_FEEDBACK = 5;
+
+const IMAGE_TYPES: Record<string, { ext: string; matches: (b: Uint8Array) => boolean }> = {
+  'image/png': {
+    ext: 'png',
+    matches: (b) => b.length >= 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47,
+  },
+  'image/jpeg': {
+    ext: 'jpg',
+    matches: (b) => b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff,
+  },
+  'image/gif': {
+    ext: 'gif',
+    matches: (b) => b.length >= 6 && String.fromCharCode(b[0], b[1], b[2], b[3]) === 'GIF8',
+  },
+  'image/webp': {
+    ext: 'webp',
+    matches: (b) =>
+      b.length >= 12 &&
+      String.fromCharCode(b[0], b[1], b[2], b[3]) === 'RIFF' &&
+      String.fromCharCode(b[8], b[9], b[10], b[11]) === 'WEBP',
+  },
+};
+
+export type AttachmentInput = { data: string; content_type: string };
+type DecodedImage = { bytes: Uint8Array; contentType: string; ext: string };
+
+const BASE64_PATTERN = /^[A-Za-z0-9+/]*={0,2}$/;
+
+/**
+ * Validates and decodes an agent-supplied image: base64 (a data: URL prefix is
+ * accepted), PNG/JPEG/WebP/GIF only, content checked against the declared type,
+ * at most MAX_ATTACHMENT_BYTES.
+ */
+export function decodeImage(
+  input: AttachmentInput
+): { ok: true; image: DecodedImage } | { ok: false; error: string } {
+  const allowedTypes = Object.keys(IMAGE_TYPES).join(', ');
+  const contentType = input.content_type.trim().toLowerCase();
+  const kind = IMAGE_TYPES[contentType];
+  if (!kind) return { ok: false, error: `Unsupported content type '${input.content_type}'. Allowed: ${allowedTypes}.` };
+
+  let payload = input.data.trim();
+  const dataUrl = /^data:([^;,]+);base64,/i.exec(payload);
+  if (dataUrl) {
+    if (dataUrl[1].toLowerCase() !== contentType) {
+      return { ok: false, error: `Data URL type '${dataUrl[1]}' does not match content type '${contentType}'.` };
+    }
+    payload = payload.slice(dataUrl[0].length);
+  }
+  payload = payload.replace(/\s+/g, '');
+  if (payload.length === 0) return { ok: false, error: 'Image data must not be empty.' };
+  if (payload.length % 4 !== 0 || !BASE64_PATTERN.test(payload)) {
+    return { ok: false, error: 'Image data is not valid base64.' };
+  }
+  // Reject before decoding anything oversized.
+  const padding = payload.endsWith('==') ? 2 : payload.endsWith('=') ? 1 : 0;
+  const byteLength = (payload.length / 4) * 3 - padding;
+  if (byteLength > MAX_ATTACHMENT_BYTES) {
+    return { ok: false, error: `Image too large (${byteLength} bytes, max ${MAX_ATTACHMENT_BYTES} bytes = 5 MB).` };
+  }
+
+  const binary = atob(payload);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+
+  if (!kind.matches(bytes)) {
+    return { ok: false, error: `Image data is not a ${contentType} file.` };
+  }
+  return { ok: true, image: { bytes, contentType, ext: kind.ext } };
+}
+
+/**
+ * Uploads to the same bucket and path scheme as the web form
+ * (screenshots/<feedbackId>-<n>-<timestamp>.<ext>) and records the
+ * feedback_attachments row with the public URL. Removes the file again if the
+ * row cannot be written.
+ */
+async function storeAttachment(
+  serviceClient: SupabaseWithStorage,
+  feedbackId: string,
+  index: number,
+  image: DecodedImage
+): Promise<{ id: string; image_url: string; created_at: string }> {
+  const bucket = serviceClient.storage.from(ATTACHMENT_BUCKET);
+  const path = `screenshots/${feedbackId}-${index}-${Date.now()}.${image.ext}`;
+
+  const { error: uploadError } = await bucket.upload(path, image.bytes, {
+    contentType: image.contentType,
+    cacheControl: '3600',
+    upsert: false,
+  });
+  throwIfError(uploadError);
+
+  const { data: urlData } = bucket.getPublicUrl(path);
+
+  const { data: row, error: insertError } = await serviceClient
+    .from('feedback_attachments')
+    .insert({ feedback_id: feedbackId, image_url: urlData.publicUrl })
+    .select('id, image_url, created_at')
+    .maybeSingle();
+  if (insertError || !row) {
+    try {
+      await bucket.remove([path]);
+    } catch (_err) {
+      // Best effort cleanup.
+    }
+    throwIfError(insertError);
+    throw new Error('The attachment row was not created.');
+  }
+  return row;
+}
+
+/**
+ * Attaches one image to an existing feedback item, the way the web form stores
+ * screenshots. No e-mail. Returns the public URL; get_feedback lists it.
+ */
+export async function addAttachment(
+  serviceClient: SupabaseWithStorage,
+  ref: string,
+  input: AttachmentInput
+): Promise<ToolOutcome> {
+  const decoded = decodeImage(input);
+  if (!decoded.ok) return decoded;
+
+  const item = await resolveFeedbackRef(serviceClient, ref);
+  if (!item.ok) return item;
+
+  // The existing count numbers the file like the form's per-upload index.
+  const { data: existing, error: existingError } = await serviceClient
+    .from('feedback_attachments')
+    .select('id')
+    .eq('feedback_id', item.id);
+  throwIfError(existingError);
+
+  const attachment = await storeAttachment(serviceClient, item.id, (existing ?? []).length, decoded.image);
+  return { ok: true, data: { feedback: { id: item.id, key: item.key }, attachment } };
 }

@@ -179,7 +179,8 @@ Model Context Protocol (streamable HTTP). Agents can list apps, fetch every
 bug/feature planned for a version (including per-platform targets), scan
 open feedback for duplicates or already-fixed bugs, update item statuses and
 post admin comments (both with the same submitter/commenter notifications as
-the admin UI), and create planned releases and assign items to them.
+the admin UI), file new items with screenshots, attach images to existing
+items, and create planned releases and assign items to them.
 
 Feedback items are identified by their key (e.g. `INTAKE-42`, the app's
 `item_key` plus the item number); tools that take an item accept the key or

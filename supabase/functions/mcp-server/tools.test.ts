@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { FEEDBACK_COLUMNS, addComment, createFeedback, createRelease, getFeedback, getVersionPlan, listApps, listFeedback, resolveFeedbackRef, resolveTargetPlatforms, setVersion, updateStatus } from './tools';
+import { FEEDBACK_COLUMNS, MAX_ATTACHMENT_BYTES, addAttachment, addComment, createFeedback, createRelease, getFeedback, getVersionPlan, decodeImage, listApps, listFeedback, resolveFeedbackRef, resolveTargetPlatforms, setVersion, updateStatus } from './tools';
 
 type QueryResult = { data: unknown; error: Error | null };
 
@@ -879,5 +879,215 @@ describe('createRelease', () => {
     const outcome = await createRelease(client, { app: 'nope', version: '2.8.3' });
 
     expect(outcome).toEqual({ ok: false, error: "No app with slug 'nope'. Use list_apps to see valid slugs." });
+  });
+});
+
+// Minimal valid file headers for each supported type.
+const PNG_BYTES = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00];
+const JPEG_BYTES = [0xff, 0xd8, 0xff, 0xe0, 0x00];
+const GIF_BYTES = [...'GIF89a'].map((c) => c.charCodeAt(0));
+const WEBP_BYTES = [...'RIFF\x00\x00\x00\x00WEBPVP8 '].map((c) => c.charCodeAt(0));
+const b64 = (bytes: number[]) => Buffer.from(bytes).toString('base64');
+
+function createStorage(opts: { uploadError?: Error | null } = {}) {
+  const bucket = {
+    upload: vi.fn(async () => ({ data: {}, error: opts.uploadError ?? null })),
+    getPublicUrl: vi.fn((path: string) => ({
+      data: { publicUrl: `https://example.supabase.co/storage/v1/object/public/feedback-attachments/${path}` },
+    })),
+    remove: vi.fn(async () => ({ data: null, error: null })),
+  };
+  return { bucket, storage: { from: vi.fn(() => bucket) } };
+}
+
+describe('decodeImage', () => {
+  it('accepts each supported type, with or without a data URL prefix', () => {
+    for (const [type, bytes] of [
+      ['image/png', PNG_BYTES], ['image/jpeg', JPEG_BYTES], ['image/gif', GIF_BYTES], ['image/webp', WEBP_BYTES],
+    ] as Array<[string, number[]]>) {
+      const plain = decodeImage({ data: b64(bytes), content_type: type });
+      expect(plain.ok).toBe(true);
+      const prefixed = decodeImage({ data: `data:${type};base64,${b64(bytes)}`, content_type: type });
+      expect(prefixed.ok).toBe(true);
+      if (prefixed.ok) expect(Array.from(prefixed.image.bytes)).toEqual(bytes);
+    }
+  });
+
+  it('rejects other content types such as svg and html', () => {
+    for (const type of ['image/svg+xml', 'text/html', 'application/pdf']) {
+      const outcome = decodeImage({ data: b64(PNG_BYTES), content_type: type });
+      expect(outcome.ok).toBe(false);
+      if (!outcome.ok) expect(outcome.error).toContain('Unsupported content type');
+    }
+  });
+
+  it('rejects bytes that do not match the declared type', () => {
+    const outcome = decodeImage({ data: b64([...'<script>alert(1)</script>'].map((c) => c.charCodeAt(0))), content_type: 'image/png' });
+    expect(outcome).toEqual({ ok: false, error: 'Image data is not a image/png file.' });
+  });
+
+  it('rejects invalid base64, empty data and a mismatching data URL type', () => {
+    expect(decodeImage({ data: 'not base64!!', content_type: 'image/png' }).ok).toBe(false);
+    expect(decodeImage({ data: '  ', content_type: 'image/png' }).ok).toBe(false);
+    expect(decodeImage({ data: `data:image/gif;base64,${b64(PNG_BYTES)}`, content_type: 'image/png' }).ok).toBe(false);
+  });
+
+  it('rejects images over 5 MB without decoding them', () => {
+    const big = 'A'.repeat(Math.ceil((MAX_ATTACHMENT_BYTES + 3) / 3) * 4);
+    const outcome = decodeImage({ data: big, content_type: 'image/png' });
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) expect(outcome.error).toContain('too large');
+  });
+});
+
+describe('addAttachment', () => {
+  it('uploads like the web form, records the row and returns the public URL', async () => {
+    const { bucket, storage } = createStorage();
+    const row = { id: 'att-1', image_url: 'https://example/x.png', created_at: '2026-11-30T00:00:00Z' };
+    const attachmentsBuilders = [
+      createBuilder({ data: [{ id: 'old' }], error: null }),
+      createBuilder({ data: row, error: null }),
+    ];
+    const client = {
+      ...createClient({
+        apps: [createBuilder({ data: REF_APP, error: null })],
+        feedback: [createBuilder({ data: REF_ROW, error: null })],
+        feedback_attachments: attachmentsBuilders,
+      }),
+      storage,
+    };
+
+    const outcome = await addAttachment(client, 'MYAPP-7', { data: b64(PNG_BYTES), content_type: 'image/png' });
+
+    expect(outcome).toEqual({ ok: true, data: { feedback: { id: 'f-1', key: 'MYAPP-7' }, attachment: row } });
+    expect(storage.from).toHaveBeenCalledWith('feedback-attachments');
+    const [path, body, options] = bucket.upload.mock.calls[0] as unknown as [string, Uint8Array, unknown];
+    expect(path).toMatch(/^screenshots\/f-1-1-\d+\.png$/);
+    expect(Array.from(body)).toEqual(PNG_BYTES);
+    expect(options).toEqual({ contentType: 'image/png', cacheControl: '3600', upsert: false });
+    expect(attachmentsBuilders[1].insert).toHaveBeenCalledWith({
+      feedback_id: 'f-1',
+      image_url: `https://example.supabase.co/storage/v1/object/public/feedback-attachments/${path}`,
+    });
+  });
+
+  it('validates the image before resolving the item or uploading', async () => {
+    const { bucket, storage } = createStorage();
+    const client = { ...createClient({}), storage };
+
+    const outcome = await addAttachment(client, 'MYAPP-7', { data: b64(PNG_BYTES), content_type: 'image/svg+xml' });
+
+    expect(outcome.ok).toBe(false);
+    expect(client.from).not.toHaveBeenCalled();
+    expect(bucket.upload).not.toHaveBeenCalled();
+  });
+
+  it('returns the unknown-item error without uploading', async () => {
+    const { bucket, storage } = createStorage();
+    const client = { ...createClient({ apps: [createBuilder({ data: null, error: null })] }), storage };
+
+    const outcome = await addAttachment(client, 'NOPE-1', { data: b64(PNG_BYTES), content_type: 'image/png' });
+
+    expect(outcome).toEqual({ ok: false, error: "No feedback item 'NOPE-1'. Use list_feedback to find valid keys." });
+    expect(bucket.upload).not.toHaveBeenCalled();
+  });
+
+  it('removes the uploaded file when the row cannot be written', async () => {
+    const { bucket, storage } = createStorage();
+    const client = {
+      ...createClient({
+        apps: [createBuilder({ data: REF_APP, error: null })],
+        feedback: [createBuilder({ data: REF_ROW, error: null })],
+        feedback_attachments: [
+          createBuilder({ data: [], error: null }),
+          createBuilder({ data: null, error: new Error('insert failed') }),
+        ],
+      }),
+      storage,
+    };
+
+    await expect(addAttachment(client, 'MYAPP-7', { data: b64(JPEG_BYTES), content_type: 'image/jpeg' }))
+      .rejects.toThrow('insert failed');
+    expect(bucket.remove).toHaveBeenCalledWith([expect.stringMatching(/^screenshots\/f-1-0-\d+\.jpg$/)]);
+  });
+});
+
+describe('createFeedback with attachments', () => {
+  const APP_ROW = { ...APP, platforms: ['ios', 'android'] };
+  const CREATED = {
+    id: 'f-new', number: 762, type: 'bug', title: 'T', description: 'D',
+    status: 'open', vote_count: 0, platform: 'ios', version: null, created_at: '2026-11-18T00:00:00Z',
+  };
+
+  it('stores each image with its index and returns the URLs', async () => {
+    const { bucket, storage } = createStorage();
+    const client = {
+      ...createClient({
+        apps: [createBuilder({ data: APP_ROW, error: null })],
+        feedback: [createBuilder({ data: CREATED, error: null })],
+        feedback_attachments: [createBuilder({ data: { id: 'a', image_url: 'u1', created_at: 'c' }, error: null })],
+      }),
+      storage,
+    };
+
+    const outcome = await createFeedback(client, {
+      app: 'my-app', type: 'bug', title: 'T', description: 'D', platform: 'ios',
+      attachments: [
+        { data: b64(PNG_BYTES), content_type: 'image/png' },
+        { data: b64(GIF_BYTES), content_type: 'image/gif' },
+      ],
+    });
+
+    expect(outcome.ok).toBe(true);
+    if (outcome.ok) expect((outcome.data as { attachments: string[] }).attachments).toEqual(['u1', 'u1']);
+    const paths = bucket.upload.mock.calls.map((call) => (call as unknown as [string])[0]);
+    expect(paths[0]).toMatch(/^screenshots\/f-new-0-\d+\.png$/);
+    expect(paths[1]).toMatch(/^screenshots\/f-new-1-\d+\.gif$/);
+  });
+
+  it('rejects an invalid attachment before creating the item', async () => {
+    const { storage } = createStorage();
+    const client = { ...createClient({}), storage };
+
+    const outcome = await createFeedback(client, {
+      app: 'my-app', type: 'bug', title: 'T', description: 'D', platform: 'ios',
+      attachments: [{ data: b64(PNG_BYTES), content_type: 'image/png' }, { data: 'xx', content_type: 'image/png' }],
+    });
+
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) expect(outcome.error).toMatch(/^Attachment 2: /);
+    expect(client.from).not.toHaveBeenCalled();
+  });
+
+  it('rejects more than five attachments', async () => {
+    const client = createClient({});
+    const one = { data: b64(PNG_BYTES), content_type: 'image/png' };
+
+    const outcome = await createFeedback(client, {
+      app: 'my-app', type: 'feature', title: 'T', description: 'D', attachments: Array(6).fill(one),
+    });
+
+    expect(outcome).toEqual({ ok: false, error: 'Too many attachments (max 5).' });
+  });
+
+  it('keeps the item and reports a failed upload', async () => {
+    const { storage } = createStorage({ uploadError: new Error('bucket down') });
+    const client = {
+      ...createClient({
+        apps: [createBuilder({ data: APP_ROW, error: null })],
+        feedback: [createBuilder({ data: CREATED, error: null })],
+      }),
+      storage,
+    };
+
+    const outcome = await createFeedback(client, {
+      app: 'my-app', type: 'bug', title: 'T', description: 'D', platform: 'ios',
+      attachments: [{ data: b64(PNG_BYTES), content_type: 'image/png' }],
+    });
+
+    expect(outcome.ok).toBe(true);
+    if (outcome.ok) {
+      expect(outcome.data).toMatchObject({ attachments: [], attachment_errors: ['Attachment 1: bucket down'] });
+    }
   });
 });

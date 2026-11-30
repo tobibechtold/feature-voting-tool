@@ -61,6 +61,30 @@ Arguments: `id` (item key such as `INTAKE-42`, or uuid). Returns one item
 (`content`, `is_admin`, `created_at`) and attachment image URLs.
 This is also how agents read a ticket's comment thread.
 
+### create_feedback
+Arguments: `app` (slug), `type` (`bug|feature`), `title` (max 200 chars),
+`description` (max 10000 chars), optional `platform` (required for a bug of
+a multi-platform app; ignored for a feature), optional `status` (default
+`open`), optional `attachments` (array of `{ data, content_type }`, see
+`add_attachment`; max 5).
+Files a new item as the admin: no vote, no submitter e-mail, no e-mail sent.
+Every attachment is validated before the item is created. Returns the item
+with its `key`, plus `attachments` (public URLs) when images were given; an
+upload that fails after the item exists is listed in `attachment_errors`
+instead of undoing the item (like the web form).
+
+### add_attachment
+Arguments: `id` (item key or uuid), `data` (base64 image bytes; a
+`data:image/...;base64,` prefix is accepted), `content_type`
+(`image/png|image/jpeg|image/webp|image/gif`).
+Stores the image exactly like a web-form screenshot: bucket
+`feedback-attachments`, path `screenshots/<feedbackId>-<n>-<timestamp>.<ext>`,
+plus a `feedback_attachments` row with the public URL. Limit: 5 MB decoded
+per image (the web form's limit). The bytes must match the declared type;
+SVG, HTML and other types are refused. Sends no e-mail. Returns the
+attachment (`id`, `image_url`, `created_at`); `get_feedback` lists the URL
+afterwards.
+
 ### update_status
 Arguments: `id` (item key or uuid), `status`
 (`open|planned|progress|completed|wont_do`).
@@ -110,4 +134,5 @@ emails as for admin comments written in the UI; the response includes
 - Responses are JSON in a text content block.
 - Submitter and commenter email addresses are never included.
 - Tokens grant read access plus write access for status updates, comments,
-  new feedback items, release assignment and creating planned releases.
+  new feedback items, image attachments, release assignment and creating
+  planned releases.
